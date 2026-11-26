@@ -21,7 +21,14 @@ from datetime import datetime, timezone, timedelta
 from pypdf import PdfReader
 from docx import Document as DocxDocument
 
-from emergentintegrations.llm.chat import LlmChat, UserMessage
+from emergentintegrations.llm.chat import (
+    LlmChat,
+    UserMessage,
+    DEFAULT_GEMINI_MODEL,
+    RETIRED_GEMINI_MODELS,
+    _resolve_api_key,
+    _is_real_key,
+)
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -30,14 +37,20 @@ load_dotenv(ROOT_DIR / '.env')
 mongo_url = os.environ.get('MONGO_URL', 'mongodb://localhost:27017')
 DB_NAME = os.environ.get('DB_NAME', 'jobsmartr')
 JWT_SECRET = os.environ.get('JWT_SECRET', 'jobsmartr_secret_key_default')
-EMERGENT_LLM_KEY = (
-    os.environ.get('GEMINI_API_KEY')
-    or os.environ.get('GOOGLE_API_KEY')
-    or os.environ.get('AI_API_KEY')
-    or os.environ.get('LLM_API_KEY')
-    or 'mock'
-)
-AI_MODEL = os.environ.get('GEMINI_MODEL') or os.environ.get('AI_MODEL') or os.environ.get('LLM_MODEL') or 'gemini-1.5-flash'
+EMERGENT_LLM_KEY = _resolve_api_key() or 'mock'
+
+def _get_gemini_model() -> str:
+    env_model = (
+        os.environ.get('GEMINI_MODEL')
+        or os.environ.get('AI_MODEL')
+        or os.environ.get('LLM_MODEL')
+        or ''
+    ).strip()
+    if env_model and env_model.lower() not in RETIRED_GEMINI_MODELS:
+        return env_model
+    return DEFAULT_GEMINI_MODEL
+
+AI_MODEL = _get_gemini_model()
 JWT_ALG = 'HS256'
 JWT_EXP_DAYS = 30
 
@@ -258,14 +271,66 @@ def _strip_json(text: str) -> str:
     return t
 
 async def _llm_json(system_msg: str, user_text: str, session_id: str) -> Dict[str, Any]:
-    chat = LlmChat(api_key=EMERGENT_LLM_KEY, session_id=session_id, system_message=system_msg)\
-        .with_model("gemini", AI_MODEL)
-    resp = await chat.send_message(UserMessage(text=user_text))
+    api_key = _resolve_api_key(EMERGENT_LLM_KEY)
+    model = _get_gemini_model()
+    chat = LlmChat(api_key=api_key, session_id=session_id, system_message=system_msg)\
+        .with_model("gemini", model)
+    try:
+        resp = await chat.send_message(UserMessage(text=user_text))
+    except RuntimeError as e:
+        logger.error(f"Gemini API execution error: {e}")
+        raise HTTPException(status_code=502, detail=str(e))
     try:
         return json.loads(_strip_json(resp))
     except Exception as e:
         logger.error(f"LLM JSON parse fail: {e}; raw={resp[:500]}")
         raise HTTPException(status_code=502, detail="AI response parse error")
+
+
+_ATS_CATEGORY_LIMITS = {
+    "keyword_match": 35,
+    "skills_match": 20,
+    "experience_relevance": 20,
+    "formatting": 15,
+    "education": 10,
+}
+
+
+def _normalize_analysis(analysis: Dict[str, Any]) -> Dict[str, Any]:
+    """Clamp ATS breakdown subscores to spec limits and ensure total equals their sum."""
+    if not isinstance(analysis, dict):
+        return analysis
+    ats = analysis.setdefault("ats", {})
+    raw_bd = ats.get("breakdown") if isinstance(ats.get("breakdown"), dict) else {}
+    norm_bd = {}
+    for key, max_val in _ATS_CATEGORY_LIMITS.items():
+        try:
+            val = int(round(float(raw_bd.get(key, 0))))
+        except (TypeError, ValueError):
+            val = 0
+        norm_bd[key] = max(0, min(max_val, val))
+    ats["breakdown"] = norm_bd
+    ats["total"] = sum(norm_bd.values())
+
+    for job in analysis.get("recommended_jobs", []) or []:
+        if isinstance(job, dict) and "match" in job:
+            try:
+                job["match"] = max(0, min(100, int(round(float(job["match"])))))
+            except (TypeError, ValueError):
+                job["match"] = 0
+    return analysis
+
+
+def _is_stale_mock_analysis(analysis_doc: Dict[str, Any]) -> bool:
+    """Detect whether a cached DB analysis was created by the static 82 fallback."""
+    a = (analysis_doc or {}).get("analysis", {})
+    parsed = a.get("parsed", {})
+    total = a.get("ats", {}).get("total")
+    return (
+        total == 82
+        and parsed.get("name") == "Candidate"
+        and parsed.get("email") == "candidate@example.com"
+    )
 
 
 async def ai_analyze_resume(resume_text: str) -> Dict[str, Any]:
@@ -312,13 +377,14 @@ async def ai_analyze_resume(resume_text: str) -> Dict[str, Any]:
   "missing_keywords": ["string", ...]
 }}
 
-Scoring rules: keyword_match max 35, skills_match max 20, experience_relevance max 20, formatting max 15, education max 10. total is sum. Recommend at least 4 roles with Indian salary ranges (LPA = Lakhs per annum in INR).
+Scoring rules: keyword_match max 35, skills_match max 20, experience_relevance max 20, formatting max 15, education max 10. total is sum. Evaluate honestly and specifically based on the actual resume content (do not copy placeholder scores). Recommend at least 4 roles with Indian salary ranges (LPA = Lakhs per annum in INR).
 
 RESUME TEXT:
 <<<
 {resume_text[:12000]}
 >>>"""
-    return await _llm_json(system, prompt, f"analyze-{uuid.uuid4()}")
+    result = await _llm_json(system, prompt, f"analyze-{uuid.uuid4()}")
+    return _normalize_analysis(result)
 
 
 async def ai_job_match(resume_text: str, jd: str) -> Dict[str, Any]:
@@ -597,30 +663,38 @@ async def upload_resume(file: UploadFile = File(...), user=Depends(get_current_u
 
 
 @api_router.post("/resumes/{resume_id}/analyze")
-async def analyze_resume(resume_id: str, user=Depends(get_current_user)):
+async def analyze_resume(resume_id: str, force: bool = False, user=Depends(get_current_user)):
     resume = await db.resumes.find_one({"id": resume_id, "user_id": user["id"]}, {"_id": 0})
     if not resume:
         raise HTTPException(status_code=404, detail="Resume not found")
 
-    # If cached analysis exists return it
     existing = await db.analyses.find_one({"resume_id": resume_id, "user_id": user["id"]}, {"_id": 0})
-    if existing:
-        return existing
+    has_live_key = _is_real_key(_resolve_api_key(EMERGENT_LLM_KEY))
+    if existing and not force:
+        # Auto-refresh stale fallback cache once a real Gemini key is configured
+        if not (has_live_key and _is_stale_mock_analysis(existing)):
+            return existing
 
     analysis = await ai_analyze_resume(resume["text"])
-    interview_prob = round(analysis.get("ats", {}).get("total", 0) * 0.6 + 50 * 0.4, 1)
+    ats_total = analysis.get("ats", {}).get("total", 0)
+    interview_prob = round(min(100.0, max(0.0, ats_total * 0.6 + 50 * 0.4)), 1)
     analysis_doc = {
-        "id": str(uuid.uuid4()),
+        "id": existing["id"] if existing else str(uuid.uuid4()),
         "resume_id": resume_id,
         "user_id": user["id"],
         "analysis": analysis,
         "interview_probability": interview_prob,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    await db.analyses.insert_one(analysis_doc)
+    if existing:
+        await db.analyses.update_one(
+            {"resume_id": resume_id, "user_id": user["id"]},
+            {"$set": dict(analysis_doc)},
+        )
+    else:
+        await db.analyses.insert_one(dict(analysis_doc))
+        await db.users.update_one({"id": user["id"]}, {"$inc": {"scans_used": 1}})
     await db.resumes.update_one({"id": resume_id}, {"$set": {"status": "analyzed"}})
-    await db.users.update_one({"id": user["id"]}, {"$inc": {"scans_used": 1}})
-    analysis_doc.pop("_id", None)
     return analysis_doc
 
 
@@ -652,10 +726,14 @@ async def job_match(req: JobMatchReq, user=Depends(get_current_user)):
     if not resume:
         raise HTTPException(status_code=404, detail="Resume not found")
     result = await ai_job_match(resume["text"], req.job_description)
+    try:
+        result["match_score"] = max(0, min(100, int(round(float(result.get("match_score", 0))))))
+    except (TypeError, ValueError):
+        result["match_score"] = 0
     # Also compute interview prob with ATS
     analysis = await db.analyses.find_one({"resume_id": req.resume_id}, {"_id": 0})
     ats_total = (analysis or {}).get("analysis", {}).get("ats", {}).get("total", 50)
-    interview_prob = round(ats_total * 0.6 + result.get("match_score", 0) * 0.4, 1)
+    interview_prob = round(min(100.0, max(0.0, ats_total * 0.6 + result["match_score"] * 0.4)), 1)
     doc = {
         "id": str(uuid.uuid4()),
         "user_id": user["id"],
@@ -812,7 +890,12 @@ async def get_subscription(user=Depends(get_current_user)):
 # =============== HEALTH ===============
 @api_router.get("/")
 async def root():
-    return {"message": "Job Smartr API", "status": "ok"}
+    return {
+        "message": "Job Smartr API",
+        "status": "ok",
+        "ai_configured": _is_real_key(_resolve_api_key(EMERGENT_LLM_KEY)),
+        "ai_model": _get_gemini_model(),
+    }
 
 
 app.include_router(api_router)

@@ -109,7 +109,7 @@ export default function Upload() {
                 </div>
                 <div className="flex items-center gap-3 text-sm">
                   <div className={`w-5 h-5 border flex items-center justify-center ${step === 'analyzing' ? 'border-[#0055FF] bg-[#0055FF] text-white animate-pulse' : 'border-[#E5E5E5] text-[#6B7280]'}`}>{step === 'analyzing' ? '•' : '2'}</div>
-                  <span className="font-medium">Running Claude AI analysis</span>
+                  <span className="font-medium">Running Gemini AI analysis</span>
                 </div>
                 <div className="flex items-center gap-3 text-sm">
                   <div className="w-5 h-5 border border-[#E5E5E5] text-[#6B7280] flex items-center justify-center">3</div>
@@ -121,7 +121,7 @@ export default function Upload() {
 
           <div className="space-y-4 animate-fade-up" style={{ animationDelay: '160ms' }}>
             {[
-              { i: BrainCircuit, t: 'Powered by Claude 4.5', d: 'Best-in-class reasoning for structured career analysis.' },
+              { i: BrainCircuit, t: 'Powered by Google Gemini', d: 'Fast, structured reasoning for accurate career analysis.' },
               { i: Clock, t: '60-second results', d: 'From upload to insights, in under a minute.' },
               { i: ShieldCheck, t: 'Privacy first', d: 'Scoped to your account. Never shared with third parties.' },
             ].map((x) => (

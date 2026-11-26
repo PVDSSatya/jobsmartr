@@ -5,7 +5,7 @@ import api from "../lib/api";
 import { Button } from "../components/ui/button";
 import { toast } from "sonner";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell as BarCell } from "recharts";
-import { AlertCircle, Sparkles, Search, TrendingUp, Loader2, ArrowRight, ArrowLeft, Award, Zap, Target as TargetIcon } from "lucide-react";
+import { AlertCircle, Sparkles, Search, TrendingUp, Loader2, ArrowRight, ArrowLeft, Award, Zap, Target as TargetIcon, RefreshCw } from "lucide-react";
 
 const statusColor = (s) => s === "green" ? "#34C759" : s === "yellow" ? "#FFCC00" : "#FF3B30";
 
@@ -52,6 +52,7 @@ export default function Results() {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [optimizing, setOptimizing] = useState(false);
+  const [reanalyzing, setReanalyzing] = useState(false);
   const [optimized, setOptimized] = useState(null);
   const navigate = useNavigate();
 
@@ -64,6 +65,19 @@ export default function Results() {
   };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   useEffect(() => { load(); }, [id]);
+
+  const reanalyze = async () => {
+    setReanalyzing(true);
+    try {
+      const r = await api.post(`/resumes/${id}/analyze?force=true`);
+      setData((prev) => ({ ...prev, analysis: r.data }));
+      toast.success("Fresh Gemini AI analysis complete");
+    } catch (e) {
+      toast.error(e?.response?.data?.detail || "Re-analysis failed");
+    } finally {
+      setReanalyzing(false);
+    }
+  };
 
   const optimize = async () => {
     setOptimizing(true);
@@ -139,7 +153,11 @@ export default function Results() {
                 {parsed.name || '—'} · {parsed.email || '—'}
               </p>
             </div>
-            <div className="flex gap-3">
+            <div className="flex flex-wrap gap-3">
+              <Button onClick={reanalyze} disabled={reanalyzing} className="btn-outline group" data-testid="reanalyze-btn">
+                <RefreshCw className={`w-4 h-4 mr-2 ${reanalyzing ? "animate-spin" : ""}`} />
+                {reanalyzing ? "Re-analyzing…" : "Re-analyze"}
+              </Button>
               <Button onClick={() => navigate(`/results/${id}/job-match`)} className="btn-outline group" data-testid="to-jd-match">
                 <Search className="w-4 h-4 mr-2" /> JD Match
                 <ArrowRight className="w-3 h-3 ml-2 transition-transform group-hover:translate-x-1" />
