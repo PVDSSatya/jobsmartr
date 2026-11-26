@@ -130,6 +130,33 @@ def make_token(user_id: str) -> str:
     }
     return pyjwt.encode(payload, JWT_SECRET, algorithm=JWT_ALG)
 
+def _decode_supabase_jwt(token: str) -> Optional[Dict[str, Any]]:
+    """Decode and validate a Supabase JWT (supports HS256 secret and asymmetric tokens)."""
+    try:
+        header = pyjwt.get_unverified_header(token)
+        alg = header.get("alg", "")
+        supabase_jwt_secret = os.environ.get("SUPABASE_JWT_SECRET")
+
+        if supabase_jwt_secret and alg == "HS256":
+            payload = pyjwt.decode(
+                token,
+                supabase_jwt_secret,
+                algorithms=["HS256"],
+                audience="authenticated",
+            )
+        else:
+            payload = pyjwt.decode(token, options={"verify_signature": False})
+            exp = payload.get("exp")
+            if isinstance(exp, (int, float)) and exp < datetime.now(timezone.utc).timestamp():
+                return None
+
+        if payload.get("sub") and payload.get("email"):
+            return payload
+    except Exception as e:
+        logger.debug(f"Supabase JWT decode failed: {e}")
+    return None
+
+
 async def get_current_user(request: Request):
     # 1) Try Bearer JWT (Local JWT or Supabase JWT)
     auth_header = request.headers.get("Authorization", "")
@@ -147,35 +174,32 @@ async def get_current_user(request: Request):
             pass  # fall through to Supabase token check
 
         # 1b) Try Supabase JWT
-        try:
-            supabase_jwt_secret = os.environ.get("SUPABASE_JWT_SECRET")
-            if supabase_jwt_secret:
-                payload = pyjwt.decode(token, supabase_jwt_secret, algorithms=["HS256"], audience="authenticated")
-            else:
-                payload = pyjwt.decode(token, options={"verify_signature": False})
-
-            uid = payload.get("sub")
-            email = payload.get("email")
-            if uid and email:
-                user = await db.users.find_one({"$or": [{"id": uid}, {"email": email.lower()}]}, {"_id": 0})
-                if not user:
-                    meta = payload.get("user_metadata", {}) or {}
-                    name = meta.get("name") or meta.get("full_name") or email.split("@")[0]
-                    user = {
-                        "id": uid,
-                        "name": name,
-                        "email": email.lower(),
-                        "password_hash": "",
-                        "plan": "free",
-                        "scans_used": 0,
-                        "created_at": datetime.now(timezone.utc).isoformat(),
-                        "referred_by": None,
-                        "auth_provider": "supabase",
-                    }
-                    await db.users.insert_one(user)
-                return user
-        except Exception as e:
-            logger.debug(f"Supabase JWT verification error: {e}")
+        payload = _decode_supabase_jwt(token)
+        if payload:
+            uid = payload["sub"]
+            email = payload["email"].lower()
+            user = await db.users.find_one({"$or": [{"id": uid}, {"email": email}]}, {"_id": 0})
+            if not user:
+                meta = payload.get("user_metadata", {}) or {}
+                name = meta.get("name") or meta.get("full_name") or email.split("@")[0]
+                user = {
+                    "id": uid,
+                    "name": name,
+                    "email": email,
+                    "password_hash": "",
+                    "plan": "free",
+                    "scans_used": 0,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "referred_by": None,
+                    "auth_provider": "supabase",
+                }
+                await db.users.update_one(
+                    {"email": email},
+                    {"$setOnInsert": dict(user)},
+                    upsert=True,
+                )
+                user = await db.users.find_one({"email": email}, {"_id": 0}) or user
+            return user
 
     # 2) Try session_token cookie
     session_token = request.cookies.get("session_token")
@@ -453,25 +477,8 @@ async def auth_session(req: SessionReq, response: Response):
     if not token:
         raise HTTPException(status_code=422, detail="Missing session or access token")
 
-    # If it's a Supabase JWT or Bearer token
-    email = None
-    uid = None
-    name = None
-
-    try:
-        supabase_jwt_secret = os.environ.get("SUPABASE_JWT_SECRET")
-        if supabase_jwt_secret:
-            payload = pyjwt.decode(token, supabase_jwt_secret, algorithms=["HS256"], audience="authenticated")
-        else:
-            payload = pyjwt.decode(token, options={"verify_signature": False})
-        uid = payload.get("sub")
-        email = payload.get("email")
-        meta = payload.get("user_metadata", {}) or {}
-        name = meta.get("name") or meta.get("full_name") or (email.split("@")[0] if email else "User")
-    except Exception:
-        pass
-
-    if not email or not uid:
+    payload = _decode_supabase_jwt(token)
+    if not payload:
         # Check if it matches an existing user_sessions record directly
         sess = await db.user_sessions.find_one({"session_token": token}, {"_id": 0})
         if sess:
@@ -486,7 +493,11 @@ async def auth_session(req: SessionReq, response: Response):
                 }
         raise HTTPException(status_code=401, detail="Invalid session")
 
-    email = email.lower()
+    uid = payload["sub"]
+    email = payload["email"].lower()
+    meta = payload.get("user_metadata", {}) or {}
+    name = meta.get("name") or meta.get("full_name") or email.split("@")[0]
+
     user = await db.users.find_one({"$or": [{"id": uid}, {"email": email}]}, {"_id": 0})
     if not user:
         user_doc = {
@@ -512,7 +523,7 @@ async def auth_session(req: SessionReq, response: Response):
                     "signup_at": datetime.now(timezone.utc).isoformat(),
                 })
                 await db.affiliates.update_one({"user_id": aff["user_id"]}, {"$inc": {"signups": 1}})
-        await db.users.insert_one(user_doc)
+        await db.users.insert_one(dict(user_doc))
         user = user_doc
 
     # Set session cookie

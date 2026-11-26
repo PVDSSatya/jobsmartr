@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useState } from "react";
 import { supabase, isSupabaseConfigured } from "../lib/supabase";
 import { toast } from "sonner";
 
@@ -8,7 +8,11 @@ export default function GoogleButton({
   label = "Continue with Google",
   testid = "google-login-btn",
 }) {
+  const [submitting, setSubmitting] = useState(false);
+
   const handleClick = async () => {
+    if (submitting) return;
+
     if (referralCode) {
       try {
         sessionStorage.setItem("js_ref_code", referralCode);
@@ -17,28 +21,30 @@ export default function GoogleButton({
       }
     }
 
-    if (isSupabaseConfigured()) {
+    if (isSupabaseConfigured() && supabase) {
+      setSubmitting(true);
       try {
-        const redirectUrl = `${window.location.origin}/dashboard`;
+        const redirectUrl = `${window.location.origin}/auth/callback`;
         const { error } = await supabase.auth.signInWithOAuth({
           provider: "google",
           options: {
             redirectTo: redirectUrl,
             queryParams: {
-              access_type: "offline",
-              prompt: "consent",
+              prompt: "select_account",
             },
           },
         });
         if (error) {
           toast.error(error.message || "Google sign-in failed");
+          setSubmitting(false);
         }
       } catch (err) {
         toast.error(err.message || "Unable to start Google sign-in");
+        setSubmitting(false);
       }
     } else {
       toast.info(
-        "Supabase Auth is not fully configured yet. Please add REACT_APP_SUPABASE_URL and REACT_APP_SUPABASE_ANON_KEY to your environment variables."
+        "Supabase Auth is not configured yet. Please add REACT_APP_SUPABASE_URL and REACT_APP_SUPABASE_ANON_KEY to your environment variables."
       );
     }
   };
@@ -47,7 +53,8 @@ export default function GoogleButton({
     <button
       type="button"
       onClick={handleClick}
-      className={`w-full flex items-center justify-center gap-3 border border-[#D4D7DC] bg-white hover:bg-[#F4F5F7] text-[#0A192F] rounded-md px-6 py-3 font-semibold transition-all ${className}`}
+      disabled={submitting}
+      className={`w-full flex items-center justify-center gap-3 border border-[#D4D7DC] bg-white hover:bg-[#F4F5F7] disabled:opacity-60 text-[#0A192F] rounded-md px-6 py-3 font-semibold transition-all ${className}`}
       data-testid={testid}
     >
       <svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true">
@@ -68,7 +75,7 @@ export default function GoogleButton({
           d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"
         />
       </svg>
-      <span>{label}</span>
+      <span>{submitting ? "Redirecting to Google…" : label}</span>
     </button>
   );
 }
